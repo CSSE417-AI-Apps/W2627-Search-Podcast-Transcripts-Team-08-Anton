@@ -4,62 +4,6 @@ This project embeds podcast transcripts so users can search for episodes that ma
 
 ## Project phases
 
-### Phase 2: The Same App on Google Cloud
-
-Phase 2 puts the Phase 1 app on the internet. **No new features**: the same pages and API, running on Google Cloud. If we'll need something in Phase 3 (new episodes arriving automatically), build it that way now instead of a quick hack.
-
-| Phase 1 (laptop) | Phase 2 (Google Cloud) |
-|---|---|
-| `public/` served by Flask | `public/` on **Firebase Hosting**, unchanged |
-| `python app.py` | one **Cloud Function**, `api`, running the same Flask routes |
-| `data/` files | **Firestore** documents |
-| ChromaDB + MiniLM | Firestore **vector search** + **Vertex AI** embeddings |
-| `GEMINI_API_KEY` in `.env` | **Secret Manager** |
-
-#### Cost safety comes first
-
-- We're on the **Blaze** plan, so we can be billed. Before anything that costs money: a **$10/month budget** and a **kill switch** (`stop_billing`) that unlinks billing at 80%. Test it with fake Pub/Sub messages and `DRY_RUN = True` before arming it.
-- Use only services that **bill by use** and scale to zero: Cloud Functions, Firestore, embedding calls, Gemini calls. Never use always-on services: Vertex AI Vector Search endpoints, VMs, Cloud SQL/AlloyDB, or `min_instances > 0`.
-- Before any command that spends money, tell me the estimated cost and wait for me to agree. We keep a **cost log**: every paid step, its estimate, and the real charge from Billing → Reports.
-- Each function runs as its **own service account** with only the roles it needs (`billing-guard@`, `podcast-api@`).
-
-#### Architecture
-
-- Hosting serves `public/` and rewrites `/api/**` to the `api` function. Same origin, so no CORS, and the pages still call relative URLs.
-- The function holds no data and no model. It calls Firestore, Vertex AI and Gemini, so it starts fast.
-- `max_instances=2`, 512 MB, 60 s timeout.
-- Changes from Phase 1's `app.py`: `store.py` reads Firestore (same function names as `episodes.py`), the podcast list comes from the `podcasts` collection, summaries are cached in a `summaries` collection, and prompts live in Firestore.
-
-#### Firestore data model
-
-```
-podcasts/{podcast}                     show info
-podcasts/{podcast}/episodes/{slug}     episode info + indexed, chunk_count
-podcasts/{podcast}/transcripts/{slug}  {segments: [{start, end, text, speaker?}]}
-chunks/{podcast}__{slug}__017          text, start, end, lines, embedding (768 numbers)
-summaries/{hash}                       cached Gemini summaries
-prompts/system, prompts/user           prompt text, editable in the console without a deploy
-```
-
-- Standard edition, database `(default)`. Security rules **deny everything**; only server code touches the data. Never use "test mode".
-- Vector indexes go in `firestore.indexes.json`: chunks by `(podcast)` and by `(podcast, slug)`. When using `.select()` with `find_nearest`, include `distance` in the select list.
-- No Cloud Storage: every transcript fits in one document (1 MiB limit).
-
-#### Embeddings
-
-- `gemini-embedding-001` with `output_dimensionality=768`, normalized. Use `RETRIEVAL_DOCUMENT` for chunks and `RETRIEVAL_QUERY` for questions.
-- `embeddings.py` is shared by the app and the backfill, so both sides embed the same way.
-- Chunk size stays at **1000** characters. Don't change the model and the chunk size at the same time.
-
-#### Scripts and commands (run from `app/`)
-
-- `python backfill.py --emulator|--cloud [--limit N]`: copies Phase 0 data into Firestore and embeds the chunks. It has no default target, prints the estimated cost and waits for `yes`, skips episodes already marked `indexed`, and writes one batch per episode.
-- `python set_prompts.py --cloud`: loads `prompts/*.txt` into Firestore. Copy good console edits back into the files so git keeps them.
-- `firebase emulators:start --import=./emulator-data --export-on-exit`: local testing. Hosting is on 5002 and the Emulator UI is on 4000. Vertex AI and Gemini calls are still **real and cost money**.
-- Deploy order: service account → secret → indexes → backfill → `firebase deploy`.
-
-## Project phases
-
 ### Phase 0: Vector Database and Command Line Search
 
 Phase 0 builds the database the rest of the application uses. It is a pipeline of six stages, each feeding the next:
@@ -188,6 +132,60 @@ Phase 1 turns the Phase 0 database into a web app: a **search page** that finds 
 - **Transcript:** each line is a `<span>`; click to play from there. While playing, highlight the current line and scroll along (binary search on start times), pausing auto-scroll for a few seconds when the reader scrolls. The title and description appear first as "Episode info", with no timestamp.
 - **Moments:** a second vector search, only inside this episode (`where={"slug": ...}`). The 6 best chunks become ticks under the player and highlighted transcript lines, with "‹ Moment 3 of 6 ›" to step through them. No AI involved.
 - **What Gemini reads (RAG):** for each moment, the chunk plus one neighbor on each side, merged where they touch, in time order. Build excerpts from transcript lines, not pasted chunks (chunks overlap by 150 characters). Add a `[mm:ss]` mark at each speaker change and at least every 30 s, and `[...]` for skipped parts. About 15,000 characters per summary.
+
+### Phase 2: The Same App on Google Cloud
+
+Phase 2 puts the Phase 1 app on the internet. **No new features**: the same pages and API, running on Google Cloud. If we'll need something in Phase 3 (new episodes arriving automatically), build it that way now instead of a quick hack.
+
+| Phase 1 (laptop) | Phase 2 (Google Cloud) |
+|---|---|
+| `public/` served by Flask | `public/` on **Firebase Hosting**, unchanged |
+| `python app.py` | one **Cloud Function**, `api`, running the same Flask routes |
+| `data/` files | **Firestore** documents |
+| ChromaDB + MiniLM | Firestore **vector search** + **Vertex AI** embeddings |
+| `GEMINI_API_KEY` in `.env` | **Secret Manager** |
+
+#### Cost safety comes first
+
+- We're on the **Blaze** plan, so we can be billed. Before anything that costs money: a **$10/month budget** and a **kill switch** (`stop_billing`) that unlinks billing at 80%. Test it with fake Pub/Sub messages and `DRY_RUN = True` before arming it.
+- Use only services that **bill by use** and scale to zero: Cloud Functions, Firestore, embedding calls, Gemini calls. Never use always-on services: Vertex AI Vector Search endpoints, VMs, Cloud SQL/AlloyDB, or `min_instances > 0`.
+- Before any command that spends money, tell me the estimated cost and wait for me to agree. We keep a **cost log**: every paid step, its estimate, and the real charge from Billing → Reports.
+- Each function runs as its **own service account** with only the roles it needs (`billing-guard@`, `podcast-api@`).
+
+#### Architecture
+
+- Hosting serves `public/` and rewrites `/api/**` to the `api` function. Same origin, so no CORS, and the pages still call relative URLs.
+- The function holds no data and no model. It calls Firestore, Vertex AI and Gemini, so it starts fast.
+- `max_instances=2`, 512 MB, 60 s timeout.
+- Changes from Phase 1's `app.py`: `store.py` reads Firestore (same function names as `episodes.py`), the podcast list comes from the `podcasts` collection, summaries are cached in a `summaries` collection, and prompts live in Firestore.
+
+#### Firestore data model
+
+```
+podcasts/{podcast}                     show info
+podcasts/{podcast}/episodes/{slug}     episode info + indexed, chunk_count
+podcasts/{podcast}/transcripts/{slug}  {segments: [{start, end, text, speaker?}]}
+chunks/{podcast}__{slug}__017          text, start, end, lines, embedding (768 numbers)
+summaries/{hash}                       cached Gemini summaries
+prompts/system, prompts/user           prompt text, editable in the console without a deploy
+```
+
+- Standard edition, database `(default)`. Security rules **deny everything**; only server code touches the data. Never use "test mode".
+- Vector indexes go in `firestore.indexes.json`: chunks by `(podcast)` and by `(podcast, slug)`. When using `.select()` with `find_nearest`, include `distance` in the select list.
+- No Cloud Storage: every transcript fits in one document (1 MiB limit).
+
+#### Embeddings
+
+- `gemini-embedding-001` with `output_dimensionality=768`, normalized. Use `RETRIEVAL_DOCUMENT` for chunks and `RETRIEVAL_QUERY` for questions.
+- `embeddings.py` is shared by the app and the backfill, so both sides embed the same way.
+- Chunk size stays at **1000** characters. Don't change the model and the chunk size at the same time.
+
+#### Scripts and commands (run from `app/`)
+
+- `python backfill.py --emulator|--cloud [--limit N]`: copies Phase 0 data into Firestore and embeds the chunks. It has no default target, prints the estimated cost and waits for `yes`, skips episodes already marked `indexed`, and writes one batch per episode.
+- `python set_prompts.py --cloud`: loads `prompts/*.txt` into Firestore. Copy good console edits back into the files so git keeps them.
+- `firebase emulators:start --import=./emulator-data --export-on-exit`: local testing. Hosting is on 5002 and the Emulator UI is on 4000. Vertex AI and Gemini calls are still **real and cost money**.
+- Deploy order: service account → secret → indexes → backfill → `firebase deploy`.
 
 #### The AI is a librarian, not an answer shop
 
