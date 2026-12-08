@@ -2,6 +2,154 @@
 
 This project will embed podcast transcripts to allow for users to search for podcast episodes that fit some sort of context. It will alos allow for more explaination about the episode and suggest sections of the episode(s) that relate to the search query.
 
+## Project phases
+
+### Phase 0: Vector Database and Command Line Search
+
+Phase 0 builds the database the rest of the application uses. It is a pipeline of six stages, each feeding the next:
+
+1. **Discovery:** read each podcast's RSS feed: every episode, its mp3, and maybe a transcript.
+2. **Audio/VTT Download:** download the feed's transcript (VTT) if it has one, otherwise the mp3.
+3. **Transcripts:** always produce the same JSON format, either converted from the VTT or made by running Whisper on the mp3.
+4. **Chunks:** split each transcript into short chunks (500 or 1000 characters, about 25 or 55 seconds of conversation).
+5. **Embeddings:** turn each chunk into a vector of numbers.
+6. **Vector Search:** turn the user's question into a vector too, and find the nearest chunks.
+
+**Goal:** a query returns a ranked list of matching chunks with the similarity score, podcast name, episode name, and the time in the episode where the match happens:
+
+```
+$ python -m phase_0_command_line_search.s6_search "energy and water use of data centers"
+   Similarity  Podcast            Episode                                           Time ▶
+1  0.694       Tech Won't Save Us  Canada's Government is Rushing AI Adoption        40:49
+2  0.688       Tech Won't Save Us  Time for a Butlerian Jihad?: A 'Dune' Chat        1:21:39
+3  0.668       Tech Won't Save Us  Why Countries Must Fight For Digital Sovereignty  16:38
+```
+
+This finds the right episode and the right minute from hundreds of hours of audio, even though none of those titles mention energy, water, or data centers.
+
+#### Stage 1: Discovery
+
+Every podcast publishes a free RSS feed: one XML file listing every episode and its mp3. We list our podcasts in `data/podcasts.json`, then turn each feed into a clean `episodes.json`.
+
+#### Stage 2: Audio/VTT Download
+
+Download the feed's VTT transcript when it exists; download the mp3 only when there is no VTT.
+
+#### Stage 3: Transcripts (the slow step)
+
+- **Feed has a transcript?** Convert the VTT to our JSON: seconds per episode.
+- **Only audio?** Run Whisper (OpenAI's open speech-to-text model) locally, using `faster-whisper` with the `large-v3-turbo` model: about 17× realtime on a laptop GPU.
+- About 430 hours of audio ≈ 26 hours of computing. Start early and run it overnight.
+
+#### Stage 4: Chunks
+
+Cut each transcript into short pieces, so search can find the moment, not just the episode. We build two chunk sizes:
+
+- **500 characters** (~25 seconds of audio): best for specific questions.
+- **1000 characters** (~55 seconds of audio): best for broad topics and reading in context.
+
+#### Stage 5: Embeddings
+
+- An embedding model turns each chunk into a vector: 384 numbers that capture its meaning.
+- Model: `all-MiniLM-L6-v2`, which is small, free, and runs on a laptop CPU.
+- ChromaDB stores each vector with its text and metadata (podcast, title, start time). There is one ChromaDB with one collection per chunk size.
+- About 70,000 chunks embed in about 10 minutes.
+
+#### Stage 6: Vector Search
+
+- Embed the question with the **same** model used for the chunks.
+- Find the chunk vectors pointing in the most similar direction, using cosine similarity. 1.0 means the same direction and 0 means unrelated.
+- Chroma reports **distance**, not similarity: `similarity = 1 − distance`.
+
+#### Design requirement: build it in stages you can rerun
+
+- Each stage is its own script, run as a module: `python -m phase_0_command_line_search.s4_chunk`
+- Each stage reads the previous stage's folder and writes its own.
+- Each stage skips work that's already done, so a crash halfway through costs nothing.
+- Every stage supports `--limit 10` (try it on 10 episodes first) and `--force` (redo work even if it's already done).
+- When something looks wrong, open the JSON in the folder between stages.
+
+#### Data layout
+
+The number on each line is the stage that writes it.
+
+```
+data/
+  podcasts.json                        1. the podcast list (slug, title, feed URL, enabled)
+  {podcast}/episodes.json              1. one dict per episode
+  {podcast}/raw_transcripts/{slug}.vtt 2. the feed's VTT transcript, as published
+  {podcast}/audio/{slug}.mp3           2. only if there's no VTT (or .m4a: the feed's format)
+  {podcast}/transcripts/{slug}.json    3. {slug, source, text, segments}
+  {podcast}/chunks/{size}/{slug}.json  4. {id, text, start, end, ...}
+  chromadb/                            5. one ChromaDB, one collection per chunk size
+```
+
+### Phase 1: Local Flask App
+
+Phase 1 turns the Phase 0 database into a web app: a **search page** that finds episodes and an **episode page** where you listen, read the transcript, and ask Gemini where to listen.
+
+#### Architecture: static pages + a JSON API
+
+- `public/`: plain HTML, CSS and JavaScript. No server-side templates.
+- Flask only answers `/api/*` with JSON, backed by ChromaDB, the `data/` folder, and Gemini.
+- Run it: `cd phase_1_local_flask_app && python app.py` → http://localhost:8080
+- Phase 2 moves `public/` to Firebase Hosting and `/api/*` to a Cloud Function, and the pages don't change. Keep the two sides separate.
+
+#### The API
+
+- `GET /api/podcasts`: the shows being searched
+- `GET /api/search?q=...&skip=...`: 8 episode cards
+- `GET /api/episodes/<podcast>?offset=0&limit=20`: episode list, newest first
+- `GET /api/episode/<podcast>/<slug>`: episode details + every transcript line
+- `GET /api/moments/<podcast>/<slug>?q=...`: where the question comes up in this episode
+- `POST /api/summary`: the AI summary (cached)
+- `POST /api/chat`: a follow-up answer
+
+#### Gemini
+
+- Gemini through Google AI Studio (free tier; the same SDK runs on Google Cloud in Phase 2). Model: `gemini-3.5-flash`.
+- `GEMINI_API_KEY` lives in a gitignored `.env`; the app loads it with python-dotenv.
+- **No AI on the search page.** 8 cards would mean 8 model calls per search (slow, rate-limited, mostly unread). Generate text only when the user opens an episode.
+
+#### The search page
+
+- Each card shows: art (episode image, else the show cover from `show.json`), show, title, date, the first ~250 characters of the show notes cut at a sentence end, the best matching line with its timestamp, and "· N moments" (how many of the top 80 chunks came from this episode). The whole card links to the episode page.
+- **Best line: retrieve coarse, re-rank fine.** ChromaDB finds the winning 1000-character chunk. Then embed each transcript line in that chunk (same model, in memory, one batch) and pick the line closest to the query; its start is the timestamp. Individual lines are **not** stored in ChromaDB (too many, and short lines retrieve badly).
+- **Grow to whole sentences:** Whisper splits sentences across lines, so add the previous line while the chosen one doesn't start a sentence and the next line while it doesn't end one (max ~300 characters). Move the timestamp back to the sentence start, and add "…" if it is still cut off.
+- **Podcast filter:** clicking a show cover leaves it out. Filter inside the vector search (`where={"podcast": {"$in": [...]}}`) so the page still gets 8 results.
+- **Episode list:** each show tile on the home page links to `?list=<podcast>`: newest first, 20 at a time, with "Load more". While a list is open, the search box searches only that show.
+- **Cleanup:** drop rebroadcasts ("Redux", "[Replay]") whose title or best line duplicates another result; use the publisher's series art for BibleProject; request 240 px images (`?tr=w-240`); pluralize counts correctly.
+- No model call on this page. A search takes about half a second.
+
+#### The URL is the state
+
+- `/index.html?q=...&skip=bibleproject`, `/index.html?list=bibleproject&n=40`, `/episode.html?podcast=...&slug=...&q=...&t=2455&e=2458`
+- `t`/`e` are the clicked moment; `n` is how many list items are showing. Back, Reload and shared links all work with no server-side sessions.
+
+#### The episode page
+
+- **Player:** `<audio src="...mp3#t=...">`, streaming from the podcast's own host. We never serve an mp3.
+- **Transcript:** each line is a `<span>`; click to play from there. While playing, highlight the current line and scroll along (binary search on start times), pausing auto-scroll for a few seconds when the reader scrolls. The title and description appear first as "Episode info", with no timestamp.
+- **Moments:** a second vector search, only inside this episode (`where={"slug": ...}`). The 6 best chunks become ticks under the player and highlighted transcript lines, with "‹ Moment 3 of 6 ›" to step through them. No AI involved.
+- **What Gemini reads (RAG):** for each moment, the chunk plus one neighbor on each side, merged where they touch, in time order. Build excerpts from transcript lines, not pasted chunks (chunks overlap by 150 characters). Add a `[mm:ss]` mark at each speaker change and at least every 30 s, and `[...]` for skipped parts. About 15,000 characters per summary.
+
+#### The AI is a librarian, not an answer shop
+
+The goal is discovery: send people to the right place to listen, not give them the answer.
+
+- Don't give away the answer: describe the questions the episode explores, not its conclusions.
+- Say whether to start from the beginning or jump to a moment.
+- Point to at most 3 moments using timestamps exactly as written, and always end with one concrete next step.
+- If asked for the answer directly, point to the moment where they'll hear it.
+
+#### Prompts
+
+- Prompts are files: `prompts/system.txt` (rules + podcast, episode, nearby episodes, excerpts) and `prompts/user.txt` (the question). They are read on every request, so editing a file and reloading is enough.
+- Send the prompt as a structure, not one string: `system_instruction` plus alternating `user`/`model` turns for follow-up chat.
+- The summary cache key includes a hash of the prompt files, so there are no stale answers.
+- **"View full prompt"** in every question bubble shows the system instruction, every turn, approximate tokens, and the model that answered.
+- The page turns each `[mm:ss]` the model writes into a chip that plays that moment.
+
 ## Who you're working with
 
 I'm a student in CSSE 417 (Designing and Building AI Systems) at Rose-Hulman, working on a team. We're building this project to **learn**. My understanding matters more than the finished product: I need to be able to explain every part of our code to my teammates and my professor. Work with me the way a senior engineer works with a junior teammate on a real software team.
