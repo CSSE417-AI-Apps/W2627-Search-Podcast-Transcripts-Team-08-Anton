@@ -2,6 +2,35 @@
 
 This project embeds podcast transcripts so users can search for episodes that match what they're looking for. It also explains each episode and points to the sections that relate to the search query.
 
+## Project overview
+
+- **End goal:** a public website that finds the best episodes for a question and the moments in them where it comes up, with Gemini explaining where to listen.
+- **Not an agent.** Our code retrieves the transcript chunks, then makes one Gemini call (RAG). The follow-up chat is one call per turn. The model never chooses tools; agents are Lab 3.
+- **Four phases:** 0 command-line search → 1 local Flask app → 2 the same app on Google Cloud → 3 a pipeline that adds new episodes by itself.
+
+### Our podcasts
+
+| Folder | Podcast | Episodes | Transcripts |
+|---|---|---|---|
+| `conan` | Conan O'Brien Needs a Friend | ~756 | audio only: Whisper |
+| `talk_python` | Talk Python To Me | ~570 | feed VTT |
+| `dn_diaries` | Darknet Diaries | ~184 | feed VTT (a few need Whisper) |
+
+The lab needs 3+ podcasts and 200+ episodes in total, with at least one audio-only show. Each teammate owns at least one podcast's Whisper run: only that person downloads its mp3s and runs Whisper, then commits the transcripts in a PR.
+
+## Code layout
+
+One folder per phase, one script per stage. Run every script from the repo root.
+
+```
+phase_0_command_line_search/   s1_discover.py ... s6_search.py (one script per stage)
+phase_1_local_flask_app/       app.py (Flask, /api/* only), public/ (HTML, CSS, JS), prompts/
+app/                           Phases 2 and 3: firebase.json, public/, functions/ (Cloud Functions),
+                               backfill.py, set_prompts.py, refresh.py, add_podcast.py
+chunk_and_rank_challenge/      the separate Chunk and Rank Challenge; never part of the Lab 1 pipeline
+data/                          see "Data layout" under Phase 0
+```
+
 ## Project phases
 
 ### Phase 0: Vector Database and Command Line Search
@@ -18,7 +47,7 @@ Phase 0 builds the database the rest of the application uses. It is a pipeline o
 **Goal:** a query returns a ranked list of matching chunks with the similarity score, podcast name, episode name, and the time in the episode where the match happens:
 
 ```
-$ python -m phase_0_command_line_search.s6_search "energy and water use of data centers"
+$ python phase_0_command_line_search/s6_search.py "energy and water use of data centers"
    Similarity  Podcast            Episode                                           Time ▶
 1  0.694       Tech Won't Save Us  Canada's Government is Rushing AI Adoption        40:49
 2  0.688       Tech Won't Save Us  Time for a Butlerian Jihad?: A 'Dune' Chat        1:21:39
@@ -63,26 +92,35 @@ Cut each transcript into short pieces, so search can find the moment, not just t
 
 #### Design requirement: build it in stages you can rerun
 
-- Each stage is its own script, run as a module: `python -m phase_0_command_line_search.s4_chunk`
+- Each stage is its own script, run from the repo root: `python phase_0_command_line_search/s4_chunk.py`
 - Each stage reads the previous stage's folder and writes its own.
 - Each stage skips work that's already done, so a crash halfway through costs nothing.
-- Every stage supports `--limit 10` (try it on 10 episodes first) and `--force` (redo work even if it's already done).
+- Every stage supports `--limit 10` (try it on 10 episodes first), `--force` (redo work even if it's already done), and `--podcast NAME` (one show only).
 - When something looks wrong, open the JSON in the folder between stages.
 
 #### Data layout
 
-The number on each line is the stage that writes it.
+The number on each line is the stage that writes it. `{podcast}` is the `folder_name` from `podcasts.json`. `{file}` is the episode's `filename`: the first 16 hex characters of a SHA-256 hash of its RSS `guid`, which never changes. Each stage adds its own extension.
 
 ```
 data/
-  podcasts.json                        1. the podcast list (slug, title, feed URL, enabled)
-  {podcast}/episodes.json              1. one dict per episode
-  {podcast}/raw_transcripts/{slug}.vtt 2. the feed's VTT transcript, as published
-  {podcast}/audio/{slug}.mp3           2. only if there's no VTT (or .m4a: the feed's format)
-  {podcast}/transcripts/{slug}.json    3. {slug, source, text, segments}
-  {podcast}/chunks/{size}/{slug}.json  4. {id, text, start, end, ...}
+  podcasts.json                        written by hand: folder_name, title, feed_url
+  {podcast}/feed.xml                   1. the RSS feed, as downloaded
+  {podcast}/show.json                  1. the show's info and image
+  {podcast}/episodes.json              1. one dict per episode (slug, guid, filename, title, date, audio_url, vtt_url, ...)
+  {podcast}/raw_transcripts/{file}.vtt 2. the feed's VTT transcript, as published
+  {podcast}/audio/{file}.mp3           2. only if there's no VTT (or .m4a: the feed's format)
+  {podcast}/transcripts/{file}.json    3. {slug, source, text, segments}
+  {podcast}/chunks/{size}/{file}.json  4. {id, text, start, end, ...}
   chromadb/                            5. one ChromaDB, one collection per chunk size
 ```
+
+#### What to commit
+
+Commit what's small or slow to recreate; gitignore what's big or quick to rebuild.
+
+- **Commit:** `podcasts.json`, `feed.xml`, `show.json`, `episodes.json`, and `transcripts/` (Whisper takes hours, so teammates share transcripts instead of rerunning it).
+- **Gitignore:** `audio/` (too big for GitHub), `raw_transcripts/` (already converted), `chunks/` and `chromadb/` (quick to rebuild). Also `__pycache__/` and `.env`.
 
 ### Phase 1: Local Flask App
 
@@ -133,6 +171,28 @@ Phase 1 turns the Phase 0 database into a web app: a **search page** that finds 
 - **Moments:** a second vector search, only inside this episode (`where={"slug": ...}`). The 6 best chunks become ticks under the player and highlighted transcript lines, with "‹ Moment 3 of 6 ›" to step through them. No AI involved.
 - **What Gemini reads (RAG):** for each moment, the chunk plus one neighbor on each side, merged where they touch, in time order. Build excerpts from transcript lines, not pasted chunks (chunks overlap by 150 characters). Add a `[mm:ss]` mark at each speaker change and at least every 30 s, and `[...]` for skipped parts. About 15,000 characters per summary.
 
+#### The AI is a librarian, not an answer shop
+
+The goal is discovery: send people to the right place to listen, not give them the answer.
+
+- Don't give away the answer: describe the questions the episode explores, not its conclusions.
+- Say whether to start from the beginning or jump to a moment.
+- Point to at most 3 moments using timestamps exactly as written, and always end with one concrete next step.
+- If asked for the answer directly, point to the moment where they'll hear it.
+
+#### Prompts
+
+- Prompts are files: `prompts/system.txt` (rules + podcast, episode, nearby episodes, excerpts) and `prompts/user.txt` (the question). They are read on every request, so editing a file and reloading is enough. (In Phase 2 they move to Firestore.)
+- Send the prompt as a structure, not one string: `system_instruction` plus alternating `user`/`model` turns for follow-up chat.
+- The summary cache key includes a hash of the prompt files, so there are no stale answers.
+- **"View full prompt"** in every question bubble shows the system instruction, every turn, approximate tokens, and the model that answered.
+- The page turns each `[mm:ss]` the model writes into a chip that plays that moment.
+
+#### Chat and safety
+
+- **A chat that can't run up the bill:** the server rebuilds the conversation itself and caps the question length, the number of follow-ups, and the output tokens. Never accept conversation history from the browser.
+- **Model output is untrusted:** build DOM elements from it (`textContent`); never put it into `innerHTML`.
+
 ### Phase 2: The Same App on Google Cloud
 
 Phase 2 puts the Phase 1 app on the internet. **No new features**: the same pages and API, running on Google Cloud. If we'll need something in Phase 3 (new episodes arriving automatically), build it that way now instead of a quick hack.
@@ -149,7 +209,7 @@ Phase 2 puts the Phase 1 app on the internet. **No new features**: the same page
 
 - We're on the **Blaze** plan, so we can be billed. Before anything that costs money: a **$10/month budget** and a **kill switch** (`stop_billing`) that unlinks billing at 80%. Test it with fake Pub/Sub messages and `DRY_RUN = True` before arming it.
 - Use only services that **bill by use** and scale to zero: Cloud Functions, Firestore, embedding calls, Gemini calls. Never use always-on services: Vertex AI Vector Search endpoints, VMs, Cloud SQL/AlloyDB, or `min_instances > 0`.
-- Before any command that spends money, tell me the estimated cost and wait for me to agree. We keep a **cost log**: every paid step, its estimate, and the real charge from Billing → Reports.
+- **Ask before anything that spends money or creates cloud resources.** Tell me the estimated cost and wait for me to agree. We keep a **cost log**: every paid step, its estimate, and the real charge from Billing → Reports.
 - Each function runs as its **own service account** with only the roles it needs (`billing-guard@`, `podcast-api@`).
 
 #### Architecture
@@ -186,23 +246,6 @@ prompts/system, prompts/user           prompt text, editable in the console with
 - `python set_prompts.py --cloud`: loads `prompts/*.txt` into Firestore. Copy good console edits back into the files so git keeps them.
 - `firebase emulators:start --import=./emulator-data --export-on-exit`: local testing. Hosting is on 5002 and the Emulator UI is on 4000. Vertex AI and Gemini calls are still **real and cost money**.
 - Deploy order: service account → secret → indexes → backfill → `firebase deploy`.
-
-#### The AI is a librarian, not an answer shop
-
-The goal is discovery: send people to the right place to listen, not give them the answer.
-
-- Don't give away the answer: describe the questions the episode explores, not its conclusions.
-- Say whether to start from the beginning or jump to a moment.
-- Point to at most 3 moments using timestamps exactly as written, and always end with one concrete next step.
-- If asked for the answer directly, point to the moment where they'll hear it.
-
-#### Prompts
-
-- Prompts are files: `prompts/system.txt` (rules + podcast, episode, nearby episodes, excerpts) and `prompts/user.txt` (the question). They are read on every request, so editing a file and reloading is enough.
-- Send the prompt as a structure, not one string: `system_instruction` plus alternating `user`/`model` turns for follow-up chat.
-- The summary cache key includes a hash of the prompt files, so there are no stale answers.
-- **"View full prompt"** in every question bubble shows the system instruction, every turn, approximate tokens, and the model that answered.
-- The page turns each `[mm:ss]` the model writes into a chip that plays that moment.
 
 ### Phase 3: Keep It Current
 
