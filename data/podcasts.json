@@ -1,0 +1,17 @@
+[
+    {
+        "folder_name": "conan",
+        "title": "Conan O'Brien Needs a Friend",
+        "feed_url": "https://feeds.simplecast.com/dHoohVNH"
+    },
+    {
+        "folder_name": "talk_python",
+        "title": "Talk Python To Me",
+        "feed_url": "https://talkpython.fm/episodes/rss"
+    },
+    {
+        "folder_name": "dn_diaries",
+        "title": "Darknet Diaries",
+        "feed_url": "https://feeds.megaphone.fm/darknetdiaries"
+    }
+]
