@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Secrets (this repo is public)
+.env
+*.local
+
+# Pipeline data that is big or quick to rebuild (see "What to commit" in CLAUDE.md)
+data/*/audio/
+data/*/raw_transcripts/
+data/*/chunks/
+data/chromadb/
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+.vscode/
